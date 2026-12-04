@@ -1,0 +1,8 @@
+fastapi
+uvicorn
+pydantic
+tldextract
+python-whois
+python-multipart
+requests
+python-dotenv
