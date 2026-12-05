@@ -1,6 +1,7 @@
 from datetime import datetime, timezone
 from typing import List, Optional
 from urllib.parse import urlparse
+import os
 import re
 
 import requests
@@ -13,7 +14,7 @@ from pydantic import BaseModel, Field
 app = FastAPI(
     title="VendorShield Trust API",
     description="Global online vendor and product legitimacy verification API for consumers worldwide.",
-    version="1.0.0",
+    version="1.1.0",
 )
 
 app.add_middleware(
@@ -23,6 +24,9 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+SUPABASE_URL = os.getenv("SUPABASE_URL", "").rstrip("/")
+SUPABASE_KEY = os.getenv("SUPABASE_KEY", "")
 
 VERIFIED_DOMAINS = {
     "amazon.com", "amazon.co.uk", "amazon.ca", "amazon.de",
@@ -36,24 +40,12 @@ VERIFIED_DOMAINS = {
 }
 
 KNOWN_SCAM_ENTITIES = {
-    "fast-iphone-clearance.shop": {
-        "reports": 14,
-        "reason": "Reported fake electronics clearance storefront.",
-    },
-    "luxury-outlet-deals.xyz": {
-        "reports": 9,
-        "reason": "Multiple non-delivery complaints after direct transfer.",
-    },
-    "@verified_luxury_resell_deals": {
-        "reports": 22,
-        "reason": "Impersonates legitimate boutiques and blocks buyers after payment.",
-    },
+    "fast-iphone-clearance.shop": {"reports": 14, "reason": "Reported fake electronics clearance storefront."},
+    "luxury-outlet-deals.xyz": {"reports": 9, "reason": "Multiple non-delivery complaints after direct transfer."},
+    "@verified_luxury_resell_deals": {"reports": 22, "reason": "Impersonates legitimate boutiques and blocks buyers after payment."},
 }
 
-HIGH_RISK_TLDS = {
-    "shop", "xyz", "top", "click", "buzz", "icu",
-    "monster", "gq", "tk", "ml", "cf", "ga", "work", "loan",
-}
+HIGH_RISK_TLDS = {"shop", "xyz", "top", "click", "buzz", "icu", "monster", "gq", "tk", "ml", "cf", "ga", "work", "loan"}
 
 SCAM_PHRASES = [
     "no refund", "no refunds", "payment validates order",
@@ -63,17 +55,8 @@ SCAM_PHRASES = [
     "friends and family only", "crypto payment only", "wire transfer only",
 ]
 
-SAFE_PAYMENT_METHODS = {
-    "escrow", "card_gateway", "credit_card", "stripe", "paypal",
-    "apple_pay", "google_pay", "klarna", "paystack", "flutterwave", "pay_on_delivery",
-}
-
-RISKY_PAYMENT_METHODS = {
-    "bank_transfer", "wire_transfer", "zelle", "cashapp",
-    "venmo_friends", "crypto", "gift_card",
-}
-
-
+SAFE_PAYMENT_METHODS = {"escrow", "card_gateway", "credit_card", "stripe", "paypal", "apple_pay", "google_pay", "klarna", "paystack", "flutterwave", "pay_on_delivery"}
+RISKY_PAYMENT_METHODS = {"bank_transfer", "wire_transfer", "zelle", "cashapp", "venmo_friends", "crypto", "gift_card"}
 class VendorVerifyRequest(BaseModel):
     identifier: str = Field(..., example="asos.com")
     platform: str = Field(default="website", example="website")
@@ -96,9 +79,58 @@ class ScamReportRequest(BaseModel):
     identifier: str = Field(..., example="@suspicious_store")
     platform: str = Field(default="instagram", example="instagram")
     reason: str = Field(..., example="Took payment and never shipped the item.")
+
+
+def supabase_headers() -> dict:
+    return {
+        "apikey": SUPABASE_KEY,
+        "Authorization": f"Bearer {SUPABASE_KEY}",
+        "Content-Type": "application/json",
+    }
+
+
+def save_report_to_db(target: str, platform: str, reason: str) -> Optional[int]:
+    if not SUPABASE_URL or not SUPABASE_KEY:
+        return None
+    try:
+        requests.post(
+            f"{SUPABASE_URL}/rest/v1/scam_reports",
+            headers={**supabase_headers(), "Prefer": "return=minimal"},
+            json={"normalized_target": target, "platform": platform, "reason": reason},
+            timeout=5,
+        )
+        res = requests.get(
+            f"{SUPABASE_URL}/rest/v1/scam_reports",
+            headers=supabase_headers(),
+            params={"normalized_target": f"eq.{target}", "select": "id"},
+            timeout=5,
+        )
+        if res.status_code == 200:
+            return len(res.json())
+    except Exception:
+        return None
+    return None
+
+
+def get_reports_from_db(target: str) -> Optional[dict]:
+    if not SUPABASE_URL or not SUPABASE_KEY:
+        return None
+    try:
+        res = requests.get(
+            f"{SUPABASE_URL}/rest/v1/scam_reports",
+            headers=supabase_headers(),
+            params={"normalized_target": f"eq.{target}", "select": "reason", "order": "created_at.desc"},
+            timeout=5,
+        )
+        if res.status_code == 200:
+            rows = res.json()
+            if rows:
+                return {"reports": len(rows), "reason": rows[0]["reason"]}
+    except Exception:
+        return None
+    return None
 def normalize_identifier(raw: str, platform: str) -> str:
     cleaned = raw.strip().lower()
-
     if platform == "website" or ("." in cleaned and not cleaned.startswith("@")):
         if not cleaned.startswith(("http://", "https://")):
             cleaned = "https://" + cleaned
@@ -108,30 +140,18 @@ def normalize_identifier(raw: str, platform: str) -> str:
         if extracted.domain and extracted.suffix:
             return f"{extracted.domain}.{extracted.suffix}"
         return host.replace("www.", "").strip("/")
-
     if platform in {"instagram", "tiktok", "twitter", "x"}:
         handle = cleaned.split("/")[-1]
         return handle if handle.startswith("@") else f"@{handle}"
-
     if platform == "whatsapp":
         return re.sub(r"[^\d+]", "", cleaned)
-
     return cleaned
 
 
 def check_live_https(domain: str) -> dict:
     try:
-        resp = requests.get(
-            f"https://{domain}",
-            timeout=5,
-            allow_redirects=True,
-            headers={"User-Agent": "VendorShieldGlobalBot/1.0"},
-        )
-        return {
-            "reachable": resp.status_code < 500,
-            "status_code": resp.status_code,
-            "final_url": resp.url,
-        }
+        resp = requests.get(f"https://{domain}", timeout=5, allow_redirects=True, headers={"User-Agent": "VendorShieldGlobalBot/1.1"})
+        return {"reachable": resp.status_code < 500}
     except requests.exceptions.SSLError:
         return {"reachable": False, "ssl_error": True}
     except Exception:
@@ -147,8 +167,7 @@ def check_domain_age_days(domain: str) -> Optional[int]:
         if isinstance(creation_date, datetime):
             if creation_date.tzinfo is None:
                 creation_date = creation_date.replace(tzinfo=timezone.utc)
-            now = datetime.now(timezone.utc)
-            return max((now - creation_date).days, 0)
+            return max((datetime.now(timezone.utc) - creation_date).days, 0)
     except Exception:
         return None
     return None
@@ -167,7 +186,8 @@ def health_check():
     return {
         "status": "online",
         "service": "VendorShield Global Trust API",
-        "version": "1.0.0",
+        "version": "1.1.0",
+        "database_connected": bool(SUPABASE_URL and SUPABASE_KEY),
     }
 
 
@@ -183,20 +203,20 @@ def verify_vendor(payload: VendorVerifyRequest):
     positives: List[str] = []
     report_count = 0
 
-    if target in KNOWN_SCAM_ENTITIES:
-        scam_info = KNOWN_SCAM_ENTITIES[target]
-        report_count = scam_info["reports"]
+    db_scam = get_reports_from_db(target)
+    seed_scam = KNOWN_SCAM_ENTITIES.get(target)
+    if db_scam or seed_scam:
+        report_count = (db_scam["reports"] if db_scam else 0) + (seed_scam["reports"] if seed_scam else 0)
+        latest_reason = db_scam["reason"] if db_scam else seed_scam["reason"]
         score -= min(45, 20 + report_count * 2)
-        flags.append(f"Reported {report_count} time(s): {scam_info['reason']}")
+        flags.append(f"Reported {report_count} time(s): {latest_reason}")
 
     if target in VERIFIED_DOMAINS:
         score = 94
         positives.append("Verified established global marketplace or payment platform.")
-
     elif platform == "website":
         extracted = tldextract.extract(target)
         tld = extracted.suffix.lower()
-
         if tld in HIGH_RISK_TLDS:
             score -= 15
             flags.append(f"Uses a high-risk domain extension (.{tld}) frequently seen on temporary scam sites.")
@@ -231,7 +251,6 @@ def verify_vendor(payload: VendorVerifyRequest):
         if age_days is not None and site_health.get("reachable"):
             score += 6
             positives.append("Valid HTTPS/SSL security active.")
-
     elif platform in {"instagram", "whatsapp", "tiktok", "facebook", "x", "twitter"}:
         score -= 5
         flags.append(f"Social/messaging seller ({platform}) — verify independent reviews and avoid direct transfers.")
@@ -268,18 +287,20 @@ def report_scam(report: ScamReportRequest):
     platform = report.platform.strip().lower()
     target = normalize_identifier(report.identifier, platform)
 
+    db_total = save_report_to_db(target, platform, report.reason)
+
     if target in KNOWN_SCAM_ENTITIES:
         KNOWN_SCAM_ENTITIES[target]["reports"] += 1
         KNOWN_SCAM_ENTITIES[target]["reason"] = report.reason
     else:
-        KNOWN_SCAM_ENTITIES[target] = {
-            "reports": 1,
-            "reason": report.reason,
-        }
+        KNOWN_SCAM_ENTITIES[target] = {"reports": 1, "reason": report.reason}
+
+    total_reports = db_total if db_total is not None else KNOWN_SCAM_ENTITIES[target]["reports"]
 
     return {
         "status": "recorded",
         "normalized_target": target,
-        "total_reports": KNOWN_SCAM_ENTITIES[target]["reports"],
+        "total_reports": total_reports,
+        "saved_permanently": db_total is not None,
         "message": "Report recorded and added to VendorShield global intelligence.",
     }
